@@ -1,0 +1,101 @@
+import re, json, datetime as dt, requests
+from bs4 import BeautifulSoup
+requests.packages.urllib3.disable_warnings()
+
+PRODUCTS = {
+ "50 MVA 132/33 kV": r"(50\s*mva.*132\s*/\s*33|132\s*/\s*33.*50\s*mva)",
+ "38/53/63 MVA 132/2x27.5": r"(38\s*/\s*53\s*/\s*63|132\s*/\s*2x27\.5|dual\s*low\s*voltage)",
+ "Auto TF 55/27.5": r"(auto\s*-?\s*transformer|55\s*/\s*27\.5)",
+ "Traction 21.6/30.24 MVA": r"(21\.6\s*mva|30\.24|(132|66)\s*/\s*2[57](\.5)?\s*kv)",
+ "IDT 17.6 MVA": r"(inverter\s*duty|\bidt\b|33\s*/\s*4x0\.66|17\.6\s*mva)",
+ "Scott 60/84/100 MVA": r"(scott|132\s*/\s*2x55|60\s*/\s*84\s*/\s*100)",
+}
+EXCLUDE = (r"(\bepc\b|turn\s*-?key|design,?\s*supply,?\s*erection|(?<!supervision of )erection|\btss\b|"
+           r"construction|civil|foundation|\bbay\b|repair|\bpoh\b|overhaul|recondition|refurbish|rewind|"
+           r"maintenance|\bamc\b|filtration|painting|augmentation|installation|hiring|"
+           r"current transformer|potential transformer|voltage transformer|\bcvt\b)")
+
+def norm(t):
+    t = t.lower().replace("×", "x").replace("*", "x")
+    return re.sub(r"(\d)\s*x\s*(\d)", r"\1x\2", t)
+
+def classify(title, ttype=""):
+    t = norm(title)
+    if ttype and not re.search(r"(normal|open)", ttype.lower()): return None
+    if re.search(EXCLUDE, t): return None
+    for name, pat in PRODUCTS.items():
+        if re.search(pat, t): return name
+    if "transformer" in t and re.search(r"(supply|procure|manufactur|purchase)", t):
+        return "Other TF supply"
+    return None
+
+def nic(state, domain, app="nicgep"):
+    return (state, "gepnic", f"https://{domain}/{app}/app?page=FrontEndLatestActiveTenders&service=page")
+
+SOURCES = [
+ nic("Central CPPP", "etenders.gov.in", "eprocure"), nic("Maharashtra", "mahatenders.gov.in"),
+ nic("Odisha", "tendersodisha.gov.in"), nic("Uttar Pradesh", "etender.up.nic.in"),
+ nic("Uttarakhand", "uktenders.gov.in"), nic("Madhya Pradesh", "mptenders.gov.in"),
+ nic("Rajasthan", "eproc.rajasthan.gov.in"), nic("Tamil Nadu", "tntenders.gov.in"),
+ nic("West Bengal", "wbtenders.gov.in"), nic("Jharkhand", "jharkhandtenders.gov.in"),
+ nic("Haryana", "etenders.hry.nic.in"), nic("Punjab", "eproc.punjab.gov.in"),
+ nic("Himachal", "hptenders.gov.in"), nic("Jammu and Kashmir", "jktenders.gov.in"),
+ nic("Kerala", "etenders.kerala.gov.in"), nic("Assam", "assamtenders.gov.in"),
+ nic("Delhi", "govtprocurement.delhi.gov.in"), nic("Goa", "eprocure.goa.gov.in"),
+ nic("Arunachal", "arunachaltenders.gov.in"), nic("Manipur", "manipurtenders.gov.in"),
+ nic("Meghalaya", "meghalayatenders.gov.in"), nic("Mizoram", "mizoramtenders.gov.in"),
+ nic("Nagaland", "nagalandtenders.gov.in"), nic("Sikkim", "sikkimtender.gov.in"),
+ nic("Tripura", "tripuratenders.gov.in"),
+ ("MSETCL", "page", "https://www.mahatransco.in/tenders/active"),
+ ("WBSETCL", "page", "https://www.wbsetcl.in/tender.php"),
+]
+H = {"User-Agent": "Mozilla/5.0 TenderRadar"}
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+TODAY = dt.datetime.now(IST).date()
+
+def get(url):
+    return BeautifulSoup(requests.get(url, headers=H, timeout=40, verify=False).text, "html.parser")
+
+def fetch_gepnic(name, url):
+    out = []
+    for tr in get(url).select("table#table tr, table.list_table tr"):
+        td = [c.get_text(" ", strip=True) for c in tr.find_all("td")]
+        if len(td) >= 6:
+            out.append(dict(source=name, title=td[4], closing=td[2], ttype="open", link=url))
+    return out
+
+def fetch_page(name, url):
+    out = []
+    for el in get(url).find_all(["tr", "li", "p"]):
+        txt = el.get_text(" ", strip=True)
+        if "transformer" in txt.lower() and len(txt) < 600:
+            a = el.find("a", href=True)
+            out.append(dict(source=name, title=txt, closing="", ttype="",
+                            link=requests.compat.urljoin(url, a["href"]) if a else url))
+    return out
+
+def closed(s):
+    try: return dt.datetime.strptime(s[:11], "%d-%b-%Y").date() < TODAY
+    except Exception: return False
+
+def main():
+    try: old = {t["title"]: t for t in json.load(open("tenders.json"))["tenders"]}
+    except Exception: old = {}
+    errors = []
+    for name, kind, url in SOURCES:
+        try:
+            rows = fetch_gepnic(name, url) if kind == "gepnic" else fetch_page(name, url)
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}"); continue
+        for r in rows:
+            p = classify(r["title"], r["ttype"])
+            if p and r["title"] not in old:
+                r.update(product=p, first_seen=TODAY.isoformat()); old[r["title"]] = r
+    keep = [t for t in old.values() if not closed(t.get("closing", ""))
+            and (TODAY - dt.date.fromisoformat(t["first_seen"])).days <= 60]
+    keep.sort(key=lambda t: t["first_seen"], reverse=True)
+    json.dump({"updated": dt.datetime.now(IST).strftime("%d %b %Y %H:%M IST"),
+               "errors": errors, "tenders": keep}, open("tenders.json", "w"), indent=1)
+
+main()
+            
